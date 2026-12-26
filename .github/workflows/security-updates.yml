@@ -1,0 +1,172 @@
+name: Security updates
+
+on:
+  schedule:
+    - cron: '47 */6 * * *'
+  workflow_dispatch:  # Read-only test. Never merges.
+
+permissions: {}
+concurrency:
+  group: security-updates-${{ github.event_name }}
+  cancel-in-progress: false
+
+env:
+  SECURITY_MANIFESTS: 'admin-web/package.json benchmarks/harbor-buzz-orchestra/pyproject.toml benchmarks/harbor-buzz-orchestra/testbed/pyproject.toml desktop/package.json package.json pnpm-lock.yaml web/package.json Cargo.lock Cargo.toml crates/buzz-core/Cargo.toml benchmarks/harbor-buzz-orchestra/testbed/uv.lock benchmarks/harbor-buzz-orchestra/uv.lock'
+  DEPLOY_CHECK: 'local fork only'
+
+jobs:
+  inspect:
+    if: >-
+      github.repository == 'AFJDOGFOODDEV/buzz' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || github.run_attempt == '1')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      vulnerability-alerts: read
+    outputs:
+      pr: ${{ steps.plan.outputs.pr }}
+      head: ${{ steps.plan.outputs.head }}
+      candidate: ${{ steps.plan.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/security_updates.py
+          sparse-checkout-cone-mode: false
+      - name: Inspect alerts, bot signature, dependency paths and PR checks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/security_updates.py inspect
+
+  test:
+    needs: inspect
+    if: needs.inspect.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.stage.outputs.tree }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the exact candidate on current main
+        id: stage
+        env:
+          CANDIDATE: ${{ needs.inspect.outputs.candidate }}
+        run: python3 -I .github/security_updates.py stage
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Run project checks without production credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CI=true
+          changed=$(git diff --cached --name-only)
+          if [[ -z "$changed" ]]; then
+            python3 - <<'PY'
+          import json, pathlib, tomllib
+          for path in ("package.json", "admin-web/package.json", "desktop/package.json", "web/package.json"):
+              json.loads(pathlib.Path(path).read_text())
+          for path in ("Cargo.toml", "Cargo.lock", "crates/buzz-core/Cargo.toml"):
+              tomllib.loads(pathlib.Path(path).read_text())
+          for folder in ("benchmarks/harbor-buzz-orchestra", "benchmarks/harbor-buzz-orchestra/testbed"):
+              for name in ("pyproject.toml", "uv.lock"):
+                  tomllib.loads((pathlib.Path(folder) / name).read_text())
+          assert pathlib.Path("pnpm-lock.yaml").stat().st_size > 0
+          print("Buzz manifest checks passed. No staged candidate.")
+          PY
+            exit 0
+          fi
+          js='^(pnpm-lock\.yaml|((admin-web|desktop|web)/)?package\.json)$'
+          py='^benchmarks/harbor-buzz-orchestra/(testbed/)?(pyproject\.toml|uv\.lock)$'
+          rust='^(Cargo\.lock|(crates/buzz-core/)?Cargo\.toml)$'
+          if grep -Evq "$js|$py|$rust" <<< "$changed"; then
+            echo "::error::Unexpected dependency path for Buzz"
+            exit 1
+          fi
+          if grep -Eq "$js" <<< "$changed"; then
+            npm install --prefix "$RUNNER_TEMP/tools" --no-audit --no-fund --ignore-scripts pnpm@11.4.0
+            export PATH="$RUNNER_TEMP/tools/node_modules/.bin:$PATH"
+            pnpm install --frozen-lockfile --ignore-scripts
+            pnpm -C desktop test
+            pnpm -C desktop build:e2e
+            pnpm -C admin-web typecheck
+            pnpm -C admin-web test
+            pnpm -C web typecheck
+          fi
+          if grep -Eq "$py" <<< "$changed"; then
+            python3 -m venv "$RUNNER_TEMP/uv-tools"
+            "$RUNNER_TEMP/uv-tools/bin/python" -m pip install --only-binary=:all: uv==0.14.0
+            for folder in benchmarks/harbor-buzz-orchestra{,/testbed}; do
+              (cd "$folder" && "$RUNNER_TEMP/uv-tools/bin/uv" run --locked --python 3.12 --extra dev pytest -q)
+            done
+          fi
+          if grep -Eq "$rust" <<< "$changed"; then
+            cargo test --locked -p buzz-core --lib
+          fi
+
+  publish:
+    needs: [inspect, test]
+    if: >-
+      github.event_name == 'schedule' && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/main' && needs.inspect.outputs.pr != '' &&
+      vars.PAUSE_SECURITY_MERGES != 'true' && 'local fork only' != 'review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: read
+      statuses: read
+      vulnerability-alerts: read
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+      fixed: ${{ steps.merge.outputs.fixed }}
+    steps:
+      # Only the trusted main branch verifier runs here. Never execute PR code.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout: .github/security_updates.py
+          sparse-checkout-cone-mode: false
+      - name: Recheck eligibility and merge only the tested head
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.inspect.outputs.pr }}
+          HEAD_SHA: ${{ needs.inspect.outputs.head }}
+          CANDIDATE: ${{ needs.inspect.outputs.candidate }}
+          TESTED_TREE: ${{ needs.test.outputs.tree }}
+        run: python3 -I .github/security_updates.py publish
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+      vulnerability-alerts: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/security_updates.py
+          sparse-checkout-cone-mode: false
+      - name: Confirm alert closure and available deployment status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGED: ${{ needs.publish.outputs.merged }}
+          FIXED: ${{ needs.publish.outputs.fixed }}
+        run: python3 -I .github/security_updates.py verify
